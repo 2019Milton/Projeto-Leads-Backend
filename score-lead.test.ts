@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { calcularScoreLead, encontrarTermos, textoRespostasPontuaveis, TERMOS_INTENCAO_FORTE, TERMOS_BAIXO_INTERESSE } from "./score-lead";
+import { calcularScoreLead, encontrarTermos, sinaisTextoDoLead, textoRespostasPontuaveis, TERMOS_INTENCAO_FORTE, TERMOS_BAIXO_INTERESSE } from "./score-lead";
 
 const base = { telefone: "5511999999999", email: "a@b.com", status: "em_conversa" }; // 55 pontos
 const temLinha = (r: any, inicio: string) => r.base.some((l: string) => l.startsWith(inicio));
@@ -104,6 +104,126 @@ test("reconhece Faculdade/Universidade e Dentista como nichos próprios", () => 
     whatsapp_transcricao_cliente: "quero fazer uma avaliação para implante"
   });
   expect(dentista.base.some((l: string) => l.includes("Dentista"))).toBe(true);
+});
+
+// ── Observação do corretor (terceira pessoa) ─────────────────────────────
+// Lead de suplementos em conversa, com telefone e sem e-mail = 50 pontos.
+const suplementos = { telefone: "5511999999999", status: "em_conversa", nicho_slug: "suplementos", nicho_nome: "Suplementos" };
+const obs = (observacao: string, extra: any = {}) => calcularScoreLead({ ...suplementos, ...extra, observacao });
+
+test("observação: os dois casos reais que não pontuavam", () => {
+  const semInteresse = obs("Não tem interesse, achou caro");
+  expect(semInteresse.pontos).toBe(20);
+  expect(semInteresse.score).toBe("frio");
+  expect(semInteresse.base).toContain('-30 Lead indica baixo interesse: "nao tem interesse", "achou caro"');
+
+  const comprou = obs("Cliente comprou no cartão de crédito é o melhor tipo de cliente");
+  expect(comprou.base).toContain('+30 Intenção forte do lead: "comprou"');
+  expect(comprou.base).toContain('+15 Lead indica preparo financeiro: "credito", "no cartao"');
+  expect(comprou.pontos).toBe(95);
+  expect(comprou.score).toBe("quente");
+});
+
+test("observação: desinteresse escrito pelo corretor tira 30", () => {
+  for (const frase of [
+    "Parou de responder depois do áudio",
+    "Desistiu da compra",
+    "Sem condições no momento",
+    "Cliente não quer mais",
+    "Cliente disse que não quer.",
+    "Não quis.",
+    "Achou muito caro o pote",
+    "Ligação cai na caixa postal",
+    "Sumiu depois do orçamento",
+    "Disse que não preencheu nada",
+    "Pediu para não entrar mais em contato",
+    "Sem retorno",
+    "Nome sujo, não passa no financiamento",
+    "Financiamento negado pelo banco",
+    "Comprou com outra corretora",
+    "Fechou com outro.",
+    "Já tinha fechado com a concorrência",
+    "Optou por outra empresa"
+  ]) {
+    const r = obs(frase);
+    expect({ frase, desinteresse: temLinha(r, "-30 Lead indica baixo interesse") }).toEqual({ frase, desinteresse: true });
+    expect({ frase, intencao: temLinha(r, "+30 Intenção forte") }).toEqual({ frase, intencao: false });
+  }
+});
+
+test("observação: intenção, urgência e preparo em terceira pessoa", () => {
+  const fechar = obs("Quer fechar essa semana");
+  expect(fechar.base).toContain('+30 Intenção forte do lead: "quer fechar"');
+  expect(fechar.base).toContain('+20 Lead demonstra urgência: "essa semana"');
+
+  for (const frase of [
+    "Pediu o link de pagamento",
+    "Vai comprar amanhã cedo",
+    "Agendou visita para sábado",
+    "Mandou os documentos hoje",
+    "Aceitou a proposta",
+    "Fechou o plano com a gente",
+    "Pagou a primeira parcela",
+    "Decidiu comprar o kit"
+  ]) {
+    expect({ frase, intencao: temLinha(obs(frase), "+30 Intenção forte") }).toEqual({ frase, intencao: true });
+  }
+
+  expect(temLinha(obs("Está com pressa, precisa logo"), "+20 Lead demonstra urgência")).toBe(true);
+  expect(temLinha(obs("Tem o dinheiro guardado, paga à vista"), "+15 Lead indica preparo financeiro")).toBe(true);
+});
+
+test("observação: negação, 'já/quase' e resultado negativo não viram intenção", () => {
+  for (const frase of [
+    "Não quer fechar agora",
+    "Ainda não comprou",
+    "Não vai comprar",
+    "Nunca contratou",
+    "Já contratou plano",
+    "Já comprou",
+    "Quase fechou o plano",
+    "Visita cancelada",
+    "Proposta recusada",
+    "Fechou a empresa, não tem mais CNPJ"
+  ]) {
+    expect({ frase, intencao: temLinha(obs(frase), "+30 Intenção forte") }).toEqual({ frase, intencao: false });
+  }
+  expect(temLinha(obs("Sem pressa nenhuma"), "+20 Lead demonstra urgência")).toBe(false);
+  expect(temLinha(obs("Não tem pressa"), "+20 Lead demonstra urgência")).toBe(false);
+  expect(temLinha(obs("Não tem dinheiro agora"), "+15 Lead indica preparo financeiro")).toBe(false);
+});
+
+test("observação: 'outro' sem quem vende não é concorrência", () => {
+  const r = obs("Gostou e comprou outro pote");
+  expect(temLinha(r, "+30 Intenção forte")).toBe(true);
+  expect(temLinha(r, "-30")).toBe(false);
+
+  // A perda para a concorrência só derruba a oração dela.
+  const misto = obs("Comprou com outra loja. Agora quer comprar o kit com a gente");
+  expect(misto.base).toContain('+30 Intenção forte do lead: "comprar", "quer comprar"');
+  expect(misto.base).toContain('-30 Lead indica baixo interesse: "fechou com a concorrencia"');
+});
+
+test("observação: recusa só como oração inteira", () => {
+  expect(temLinha(obs("Não quer plano caro, prefere o básico"), "-30")).toBe(false);
+  expect(temLinha(obs("Não gostou do sabor morango, quer chocolate"), "-30")).toBe(false);
+  expect(temLinha(obs("Não gostou."), "-30")).toBe(true);
+});
+
+test("vocabulário da observação não vale para a fala do cliente", () => {
+  const irma = calcularScoreLead({ ...suplementos, whatsapp_transcricao_cliente: "minha irmã comprou com vocês e gostou" });
+  expect(temLinha(irma, "+30 Intenção forte")).toBe(false);
+  expect(irma.pontos).toBe(50);
+
+  const caro = calcularScoreLead({ ...suplementos, whatsapp_transcricao_cliente: "achou caro? eu não" });
+  expect(temLinha(caro, "-30")).toBe(false);
+});
+
+test("sinaisTextoDoLead usa a mesma leitura do score", () => {
+  const s = sinaisTextoDoLead({ ...suplementos, observacao: "Não tem interesse", whatsapp_transcricao_cliente: "quero comprar whey" });
+  expect(s.intencao).toEqual(["comprar"]);
+  expect(s.desinteresse).toEqual(["nao tem interesse"]);
+  expect(s.nicho).toEqual(["whey"]);
 });
 
 test("faixas, status e score manual", () => {

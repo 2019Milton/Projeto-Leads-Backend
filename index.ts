@@ -190,13 +190,10 @@ import {
 import { avaliarSaldoIA, mensagemSaldoIA, recargaAutomaticaValida } from "./saldo-ia";
 
 import {
-  TERMOS_BAIXO_INTERESSE,
-  TERMOS_INTENCAO_FORTE,
-  TERMOS_PREPARO_FINANCEIRO,
-  TERMOS_URGENCIA,
   calcularScoreLead,
   detectarChaveNicho,
   encontrarTermos,
+  sinaisTextoDoLead,
   textoSinaisDoLead,
 } from "./score-lead";
 
@@ -4058,19 +4055,22 @@ function usuarioTemIA(user: any) {
 function detectarSinaisIA(lead: any, ml: any) {
   const texto = textoSinaisDoLead(lead);
   const achou = (termos: string[]) => encontrarTermos(texto, termos).length > 0;
+  // Os grupos que pontuam vêm da mesma leitura do score (inclui o vocabulário
+  // em terceira pessoa da observação do corretor).
+  const doScore = sinaisTextoDoLead(lead);
   const sinais: string[] = [];
   const riscos: string[] = [];
 
-  const intencao = encontrarTermos(texto, TERMOS_INTENCAO_FORTE);
+  const intencao = doScore.intencao;
   if (intencao.length) {
     sinais.push(`demonstrou intencao de avancar (${intencao.slice(0, 3).join(", ")})`);
   }
 
-  if (achou(TERMOS_PREPARO_FINANCEIRO)) {
+  if (doScore.preparo.length) {
     sinais.push("mencionou financiamento, entrada ou preparo financeiro");
   }
 
-  if (achou(TERMOS_URGENCIA)) {
+  if (doScore.urgencia.length) {
     sinais.push("indicou urgencia ou prazo curto");
   }
 
@@ -4082,7 +4082,7 @@ function detectarSinaisIA(lead: any, ml: any) {
     sinais.push(`ML estima ${ml.probabilidade_conversao || 0}% de conversao`);
   }
 
-  if (achou(TERMOS_BAIXO_INTERESSE)) {
+  if (doScore.desinteresse.length) {
     riscos.push("sinalizou baixo interesse");
   }
 
