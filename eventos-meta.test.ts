@@ -1,6 +1,43 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { etapaFunilFormularioMeta, montarEventoMeta, nomeSobrenomeMeta, valorNegocioLead, valorVendaInformado } from "./eventos-meta";
+import {
+  etapaFunilFormularioMeta,
+  montarEventoLeadWhatsappMeta,
+  montarEventoMeta,
+  nomeSobrenomeMeta,
+  valorNegocioLead,
+  valorVendaInformado
+} from "./eventos-meta";
+
+test("WhatsApp qualificado: LeadSubmitted com os mesmos dados do QualifiedLead", () => {
+  const lead = { ctwa_clid: "ARAkLkA8", plataforma: "whatsapp", telefone: "5511987654321", nome: "Ana Souza" };
+  const params = { lead, etapa: "Qualified Lead" as const, wabaId: "123", agoraSegundos: 1_790_000_000 };
+  const qualificado = montarEventoMeta(params);
+  const lead_ = montarEventoLeadWhatsappMeta(params);
+
+  expect(lead_).toEqual({ ...qualificado, event_name: "LeadSubmitted" });
+  expect(lead_).toEqual({
+    event_name: "LeadSubmitted",
+    event_time: 1_790_000_000,
+    action_source: "business_messaging",
+    messaging_channel: "whatsapp",
+    user_data: { ctwa_clid: "ARAkLkA8", whatsapp_business_account_id: "123" }
+  });
+  // O QualifiedLead em si não muda (nem é alterado pelo LeadSubmitted).
+  expect(qualificado.event_name).toBe("QualifiedLead");
+  lead_!.user_data.extra = "x";
+  expect(qualificado.user_data.extra).toBeUndefined();
+});
+
+test("LeadSubmitted só para WhatsApp qualificado: venda, funil, formulário e site ficam como estão", () => {
+  const whatsapp = { ctwa_clid: "x", plataforma: "whatsapp" };
+  expect(montarEventoLeadWhatsappMeta({ lead: whatsapp, etapa: "Closed Won", wabaId: "1" })).toBeNull();
+  expect(montarEventoLeadWhatsappMeta({ lead: whatsapp, etapa: "Contacted", wabaId: "1" })).toBeNull();
+  expect(montarEventoLeadWhatsappMeta({ lead: { lead_id: "1234567890123456" }, etapa: "Qualified Lead" })).toBeNull();
+  expect(montarEventoLeadWhatsappMeta({ lead: { id: 1, plataforma: "site", origem: "meta" }, etapa: "Qualified Lead" })).toBeNull();
+  expect(montarEventoLeadWhatsappMeta({ lead: { id: 1, plataforma: "site", origem: "meta", ctwa_clid: "x" }, etapa: "Qualified Lead" })).toBeNull();
+  expect(montarEventoLeadWhatsappMeta({ lead: { plataforma: "whatsapp" }, etapa: "Qualified Lead", wabaId: "1" })).toBeNull();
+});
 
 const sha = (valor: string) => createHash("sha256").update(valor).digest("hex");
 const ACENTO_AGUDO = String.fromCharCode(0x301);

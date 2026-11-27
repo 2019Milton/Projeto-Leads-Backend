@@ -224,3 +224,29 @@ export function montarEventoMeta(params: {
     custom_data: customData
   };
 }
+
+// Evento de "lead" do WhatsApp, mandado junto do QualifiedLead.
+// A meta de desempenho "Maximizar o número de leads através de mensagens"
+// (anúncio de clique para o WhatsApp otimizando por lead em vez de conversa)
+// só libera depois que a Meta recebe evento de lead ou compra pela API de
+// Conversões de Mensagens de Negócios, com a conversa marcada como lead em
+// até 7 dias do clique. A Meta não diz se o QualifiedLead conta como lead; o
+// evento de lead da lista padrão é o LeadSubmitted. Ele sai no mesmo momento
+// e com os mesmos dados do QualifiedLead (ctwa_clid + WABA), só para lead
+// qualificado: o "lead" que a Meta aprende a buscar é o qualificado, não
+// qualquer conversa. Nada muda no QualifiedLead em si.
+// Doc: facebook.com/business/help/575610661605746 e
+//      developers.facebook.com/documentation/ads-commerce/conversions-api/business-messaging
+export const EVENTO_LEAD_WHATSAPP_META = "LeadSubmitted";
+
+export function montarEventoLeadWhatsappMeta(params: {
+  lead: any;
+  etapa: EtapaConversao | EtapaFunilFormulario | EtapaSite;
+  wabaId?: string | null;
+  agoraSegundos?: number;
+}): Record<string, any> | null {
+  const { lead, etapa } = params;
+  if (etapa !== "Qualified Lead" || !lead?.ctwa_clid || lead?.plataforma === "site") return null;
+  const qualificado = montarEventoMeta(params);
+  return { ...qualificado, event_name: EVENTO_LEAD_WHATSAPP_META, user_data: { ...qualificado.user_data } };
+}

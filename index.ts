@@ -152,6 +152,7 @@ import {
   MOEDA_VALOR_NEGOCIO,
   etapaFunilFormularioMeta,
   idEventoSiteMeta,
+  montarEventoLeadWhatsappMeta,
   montarEventoMeta,
   valorVendaInformado,
   type EtapaConversao,
@@ -1494,6 +1495,43 @@ async function obterOuCriarDatasetMetaUsuario(
   return criado.id as string;
 }
 
+// LeadSubmitted do WhatsApp (ver montarEventoLeadWhatsappMeta): vai num
+// envio à parte, depois que o QualifiedLead já foi aceito, e nunca muda o
+// resultado dele — recusa, aviso, demora ou queda de rede só ficam no log.
+// Não tenta de novo: o QualifiedLead já ficou marcado como enviado, e a Meta
+// não deduplica eventos de Mensagens de Negócios (repetir contaria duas vezes).
+async function enviarEventoLeadWhatsappMeta(
+  datasetId: string,
+  token: string,
+  evento: Record<string, any>
+): Promise<void> {
+  try {
+    const resposta = await fetch(
+      `https://graph.facebook.com/v19.0/${datasetId}/events?access_token=${token}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: [evento] }),
+        signal: AbortSignal.timeout(8000)
+      }
+    ).then(r => r.json());
+
+    if (resposta?.error) {
+      console.warn(
+        `CONVERSION LEADS (${evento.event_name}) recusado pela Meta (QualifiedLead segue valendo):`,
+        mensagemErroMeta(resposta, "Erro ao enviar evento para a Meta")
+      );
+      return;
+    }
+
+    if (Array.isArray(resposta?.messages) && resposta.messages.length) {
+      console.warn(`CONVERSION LEADS (${evento.event_name}) avisos da Meta:`, JSON.stringify(resposta.messages));
+    }
+  } catch (err: any) {
+    console.warn(`CONVERSION LEADS (${evento?.event_name}) falhou (QualifiedLead segue valendo):`, err?.message || err);
+  }
+}
+
 async function enviarEventoMetaConversionLeads(
   usuarioId: number,
   lead: any,
@@ -1549,7 +1587,8 @@ async function enviarEventoMetaConversionLeads(
 
     // Formulário (Conversion Leads) e WhatsApp (Business Messaging) têm
     // formatos e nomes de evento diferentes — ver eventos-meta.ts.
-    const evento = montarEventoMeta({ lead, etapa: eventName, wabaId });
+    const agoraSegundos = Math.floor(Date.now() / 1000);
+    const evento = montarEventoMeta({ lead, etapa: eventName, wabaId, agoraSegundos });
 
     const resposta = await fetch(
       `https://graph.facebook.com/v19.0/${datasetId}/events?access_token=${token}`,
@@ -1573,6 +1612,13 @@ async function enviarEventoMetaConversionLeads(
     // no WhatsApp).
     if (Array.isArray(resposta?.messages) && resposta.messages.length) {
       console.warn(`CONVERSION LEADS (${evento.event_name}) avisos da Meta:`, JSON.stringify(resposta.messages));
+    }
+
+    // Lead qualificado do WhatsApp: manda também o LeadSubmitted (mesmos
+    // dados, outro nome), só depois do QualifiedLead aceito.
+    const eventoLeadWhatsapp = montarEventoLeadWhatsappMeta({ lead, etapa: eventName, wabaId, agoraSegundos });
+    if (eventoLeadWhatsapp) {
+      await enviarEventoLeadWhatsappMeta(datasetId, token, eventoLeadWhatsapp);
     }
 
     return { ok: true };
