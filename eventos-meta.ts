@@ -250,3 +250,16 @@ export function montarEventoLeadWhatsappMeta(params: {
   const qualificado = montarEventoMeta(params);
   return { ...qualificado, event_name: EVENTO_LEAD_WHATSAPP_META, user_data: { ...qualificado.user_data } };
 }
+
+// Dataset ligado à conta do WhatsApp (WABA). A doc de Mensagens de Negócios
+// manda os eventos do WhatsApp para o dataset obtido pela própria WABA
+// (POST /{waba_id}/dataset devolve o existente ou cria um) — não para um
+// dataset da conta de anúncios, que é onde a plataforma mandava antes e que
+// nenhuma WABA tinha ligado (visto em produção em 2026-11-27).
+// Doc: developers.facebook.com/documentation/ads-commerce/conversions-api/business-messaging
+// A resposta vem como { id } (POST) ou { data: [{ id }] } (GET).
+export function extrairIdDatasetMeta(resposta: any): string | null {
+  const id = resposta?.id ?? (Array.isArray(resposta?.data) ? resposta.data[0]?.id : null);
+  const texto = id === null || id === undefined ? "" : String(id).trim();
+  return /^\d+$/.test(texto) ? texto : null;
+}

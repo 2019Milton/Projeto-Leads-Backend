@@ -2,12 +2,24 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   etapaFunilFormularioMeta,
+  extrairIdDatasetMeta,
   montarEventoLeadWhatsappMeta,
   montarEventoMeta,
   nomeSobrenomeMeta,
   valorNegocioLead,
   valorVendaInformado
 } from "./eventos-meta";
+
+test("id do dataset da conta do WhatsApp: aceita { id } e { data: [{ id }] }, recusa o resto", () => {
+  expect(extrairIdDatasetMeta({ id: "1234567890" })).toBe("1234567890");
+  expect(extrairIdDatasetMeta({ id: 1234567890 })).toBe("1234567890");
+  expect(extrairIdDatasetMeta({ data: [{ id: "987" }] })).toBe("987");
+  expect(extrairIdDatasetMeta({ data: [] })).toBeNull();
+  expect(extrairIdDatasetMeta({ error: { message: "sem permissão" } })).toBeNull();
+  expect(extrairIdDatasetMeta({ id: "abc" })).toBeNull();
+  expect(extrairIdDatasetMeta(null)).toBeNull();
+  expect(extrairIdDatasetMeta(undefined)).toBeNull();
+});
 
 test("WhatsApp qualificado: LeadSubmitted com os mesmos dados do QualifiedLead", () => {
   const lead = { ctwa_clid: "ARAkLkA8", plataforma: "whatsapp", telefone: "5511987654321", nome: "Ana Souza" };

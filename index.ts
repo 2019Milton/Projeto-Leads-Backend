@@ -151,6 +151,7 @@ import {
 import {
   MOEDA_VALOR_NEGOCIO,
   etapaFunilFormularioMeta,
+  extrairIdDatasetMeta,
   idEventoSiteMeta,
   montarEventoLeadWhatsappMeta,
   montarEventoMeta,
@@ -1532,6 +1533,47 @@ async function enviarEventoLeadWhatsappMeta(
   }
 }
 
+// Dataset ligado à conta do WhatsApp do corretor (ver extrairIdDatasetMeta
+// em eventos-meta.ts). Fica guardado em plataforma_conexoes.dados_conta
+// .dataset_whatsapp_id; sem ele, POST /{waba_id}/dataset devolve o existente
+// ou cria — idempotente, então se uma reconexão apagar o dados_conta a próxima
+// chamada recupera o mesmo. Nunca impede o envio: falhou, devolve null e o
+// evento vai pro dataset de sempre.
+async function obterDatasetWhatsappMeta(
+  usuarioId: number,
+  wabaId: string,
+  cacheado: string | null,
+  tokens: string[]
+): Promise<string | null> {
+  if (cacheado) return cacheado;
+
+  for (const tokenTentativa of tokens) {
+    try {
+      const resposta = await fetch(
+        `https://graph.facebook.com/${WHATSAPP_CLOUD_API_VERSION}/${wabaId}/dataset?access_token=${tokenTentativa}`,
+        { method: "POST", signal: AbortSignal.timeout(8000) }
+      ).then(r => r.json());
+
+      const datasetId = extrairIdDatasetMeta(resposta);
+      if (datasetId) {
+        await client.query(
+          `UPDATE plataforma_conexoes
+           SET dados_conta = COALESCE(dados_conta, '{}'::jsonb) || jsonb_build_object('dataset_whatsapp_id', $1::text)
+           WHERE usuario_id = $2 AND plataforma = 'whatsapp'`,
+          [datasetId, usuarioId]
+        ).catch((err: any) => console.warn(`[meta-whatsapp] usuario ${usuarioId}: dataset do WhatsApp não foi guardado:`, err?.message || err));
+        return datasetId;
+      }
+
+      console.warn(`[meta-whatsapp] usuario ${usuarioId}: dataset do WhatsApp não obtido:`, mensagemErroMeta(resposta, "resposta sem id"));
+    } catch (err: any) {
+      console.warn(`[meta-whatsapp] usuario ${usuarioId}: dataset do WhatsApp não obtido:`, err?.message || err);
+    }
+  }
+
+  return null;
+}
+
 async function enviarEventoMetaConversionLeads(
   usuarioId: number,
   lead: any,
@@ -1568,42 +1610,85 @@ async function enviarEventoMetaConversionLeads(
   // conexão de WhatsApp desse corretor (mesma tabela usada pra achar o
   // usuario_id ao processar mensagens, plataforma_conexoes).
   let wabaId: string | null = null;
+  let tokenWhatsapp: string | null = null;
+  let datasetWhatsappGuardado: string | null = null;
   if (isCtwa) {
     const conexaoWhatsapp = await client.query(
-      `SELECT dados_conta->>'waba_id' AS waba_id FROM plataforma_conexoes WHERE usuario_id = $1 AND plataforma = 'whatsapp' LIMIT 1`,
+      `SELECT dados_conta->>'waba_id' AS waba_id,
+              dados_conta->>'dataset_whatsapp_id' AS dataset_whatsapp_id,
+              access_token
+       FROM plataforma_conexoes WHERE usuario_id = $1 AND plataforma = 'whatsapp' LIMIT 1`,
       [usuarioId]
     );
     wabaId = conexaoWhatsapp.rows[0]?.waba_id || null;
+    tokenWhatsapp = conexaoWhatsapp.rows[0]?.access_token || null;
+    datasetWhatsappGuardado = conexaoWhatsapp.rows[0]?.dataset_whatsapp_id || null;
     if (!wabaId) {
       return { ok: false, erro: "WhatsApp nao conectado (sem waba_id)" };
     }
   }
 
-  try {
+  const postarEventos = (datasetDestino: string, tokenDestino: string, eventos: Record<string, any>[]) =>
+    fetch(
+      `https://graph.facebook.com/v19.0/${datasetDestino}/events?access_token=${tokenDestino}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: eventos })
+      }
+    ).then(r => r.json());
 
-    const datasetId =
-      conexao.rows[0]?.dataset_id ||
-      (await obterOuCriarDatasetMetaUsuario(usuarioId, contaAnunciosId, token));
+  try {
 
     // Formulário (Conversion Leads) e WhatsApp (Business Messaging) têm
     // formatos e nomes de evento diferentes — ver eventos-meta.ts.
     const agoraSegundos = Math.floor(Date.now() / 1000);
     const evento = montarEventoMeta({ lead, etapa: eventName, wabaId, agoraSegundos });
 
-    const resposta = await fetch(
-      `https://graph.facebook.com/v19.0/${datasetId}/events?access_token=${token}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ data: [evento] })
-      }
-    ).then(r => r.json());
+    // WhatsApp: primeiro o dataset ligado à conta do WhatsApp (o que a Meta
+    // usa pra ligar o evento ao anúncio), com o token do WhatsApp e depois o
+    // da Meta. Só passa pro próximo quando a Meta RECUSA (resposta com erro,
+    // nada gravado); queda de rede cai no catch e é tentada de novo depois,
+    // como sempre foi — repetir num envio que pode ter chegado contaria duas
+    // vezes. Se nenhum aceitar, vai pro dataset de sempre, como antes.
+    let resposta: any = null;
+    let destinoUsado: { datasetId: string; token: string } | null = null;
 
-    if (resposta?.error) {
-      const erro =
-        mensagemErroMeta(resposta, "Erro ao enviar evento para a Meta");
-      console.error(`CONVERSION LEADS (${evento.event_name}) erro:`, erro);
-      return { ok: false, erro };
+    if (isCtwa && wabaId) {
+      const tokensWhatsapp = [tokenWhatsapp, token].filter((t, i, lista): t is string => Boolean(t) && lista.indexOf(t) === i);
+      const datasetWhatsapp = await obterDatasetWhatsappMeta(usuarioId, wabaId, datasetWhatsappGuardado, tokensWhatsapp);
+      if (datasetWhatsapp) {
+        for (const tokenDestino of tokensWhatsapp) {
+          const tentativa = await postarEventos(datasetWhatsapp, tokenDestino, [evento]);
+          if (!tentativa?.error) {
+            resposta = tentativa;
+            destinoUsado = { datasetId: datasetWhatsapp, token: tokenDestino };
+            console.log(`CONVERSION LEADS (${evento.event_name}) usuario ${usuarioId}: enviado ao dataset do WhatsApp`);
+            break;
+          }
+          console.warn(
+            `CONVERSION LEADS (${evento.event_name}) dataset do WhatsApp recusou, tentando o próximo:`,
+            mensagemErroMeta(tentativa, "Erro ao enviar evento para a Meta")
+          );
+        }
+      }
+    }
+
+    if (!destinoUsado) {
+      const datasetId =
+        conexao.rows[0]?.dataset_id ||
+        (await obterOuCriarDatasetMetaUsuario(usuarioId, contaAnunciosId, token));
+
+      resposta = await postarEventos(datasetId, token, [evento]);
+
+      if (resposta?.error) {
+        const erro =
+          mensagemErroMeta(resposta, "Erro ao enviar evento para a Meta");
+        console.error(`CONVERSION LEADS (${evento.event_name}) erro:`, erro);
+        return { ok: false, erro };
+      }
+
+      destinoUsado = { datasetId, token };
     }
 
     // A Meta responde 200 mesmo quando descarta ou estranha o evento — o
@@ -1618,7 +1703,7 @@ async function enviarEventoMetaConversionLeads(
     // dados, outro nome), só depois do QualifiedLead aceito.
     const eventoLeadWhatsapp = montarEventoLeadWhatsappMeta({ lead, etapa: eventName, wabaId, agoraSegundos });
     if (eventoLeadWhatsapp) {
-      await enviarEventoLeadWhatsappMeta(datasetId, token, eventoLeadWhatsapp);
+      await enviarEventoLeadWhatsappMeta(destinoUsado.datasetId, destinoUsado.token, eventoLeadWhatsapp);
     }
 
     return { ok: true };
