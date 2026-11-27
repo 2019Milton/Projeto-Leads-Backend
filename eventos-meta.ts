@@ -90,11 +90,36 @@ function lerAtribuicao(valor: unknown): any {
   try { return JSON.parse(String(valor || "{}")); } catch { return {}; }
 }
 
-// Lead de site: casamento pelo clique (fbc/fbp) + e-mail/telefone com hash
-// (formato de user_data da Conversions API: em/ph/external_id hasheados;
-// fbc, fbp, IP e user agent crus). A chegada ("Lead") vai como evento de
-// site; qualificação e venda aconteceram depois, no atendimento, e vão como
-// evento do sistema.
+// Parte do nome no formato de fn/ln da Conversions API: minúsculo, sem
+// pontuação nem espaço; acento fica (UTF-8, forma composta) — a doc dá
+// "valéry" como exemplo de nome normalizado.
+// Doc: developers.facebook.com/docs/marketing-api/conversions-api/parameters/customer-information-parameters
+function normalizarParteNomeMeta(parte: string): string {
+  return parte.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}]/gu, "");
+}
+
+// fn = primeira palavra do nome digitado no formulário, ln = última. Inicial
+// solta ("Ana C.") não vira sobrenome, e nome de uma palavra só manda fn.
+export function nomeSobrenomeMeta(nome: unknown): { fn?: string; ln?: string } {
+  const partes = String(nome ?? "")
+    .split(/\s+/)
+    .map(normalizarParteNomeMeta)
+    .filter(parte => parte.length >= 2);
+  const saida: { fn?: string; ln?: string } = {};
+  if (partes.length >= 1) saida.fn = partes[0];
+  if (partes.length >= 2) saida.ln = partes[partes.length - 1];
+  return saida;
+}
+
+// Lead de site: casamento pelo clique (fbc/fbp) + e-mail, telefone, nome e
+// país com hash (formato de user_data da Conversions API: em/ph/fn/ln/
+// country/external_id hasheados; fbc, fbp, IP e user agent crus). Nome e
+// país entram porque a Meta lista nome entre os dados de maior qualidade e
+// pede o país sempre, mesmo com todos os clientes no mesmo país. Estado,
+// cidade e CEP não vão: o formulário não pergunta e adivinhar (pelo DDD, por
+// exemplo) não é dado real. A chegada ("Lead") vai como evento de site;
+// qualificação e venda aconteceram depois, no atendimento, e vão como evento
+// do sistema.
 function montarEventoSiteMeta(lead: any, etapa: string, eventTime: number, valor: number | null) {
   const atr = lerAtribuicao(lead?.atribuicao);
   const user_data: Record<string, any> = {};
@@ -102,9 +127,21 @@ function montarEventoSiteMeta(lead: any, etapa: string, eventTime: number, valor
   const email = String(lead?.email || "").trim().toLowerCase();
   if (email) user_data.em = [sha256(email)];
 
-  let telefone = String(lead?.telefone || "").replace(/\D/g, "");
-  if (telefone && !telefone.startsWith("55") && (telefone.length === 10 || telefone.length === 11)) telefone = `55${telefone}`;
+  // Formato de ph da Meta: só dígitos, sem zero à esquerda ("011..." vira
+  // "11..."), com código do país. DDD + número (10 ou 11 dígitos) ganha o 55
+  // sempre — inclusive DDD 55 (RS), que antes ficava sem o código do país por
+  // já começar com "55".
+  let telefone = String(lead?.telefone || "").replace(/\D/g, "").replace(/^0+/, "");
+  if (telefone.length === 10 || telefone.length === 11) telefone = `55${telefone}`;
   if (telefone) user_data.ph = [sha256(telefone)];
+
+  const { fn, ln } = nomeSobrenomeMeta(lead?.nome);
+  if (fn) user_data.fn = [sha256(fn)];
+  if (ln) user_data.ln = [sha256(ln)];
+
+  // Celular/fixo brasileiro completo (55 + DDD + número). Telefone de fora
+  // ou incompleto: sem país, pra não mandar um país errado.
+  if (/^55\d{10,11}$/.test(telefone)) user_data.country = [sha256("br")];
 
   if (lead?.id !== undefined && lead?.id !== null) user_data.external_id = [sha256(`lead-${lead.id}`)];
   if (atr.fbc) user_data.fbc = String(atr.fbc);

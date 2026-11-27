@@ -95,6 +95,7 @@ test("evento de site da Meta: Lead na chegada (site), venda como Purchase (siste
     user_data: {
       em: [sha("ana@x.com")],
       ph: [sha("5511987654321")],
+      country: [sha("br")],
       external_id: [sha("lead-42")],
       fbc: "fb.1.1.abc",
       fbp: "fb.1.2.3",

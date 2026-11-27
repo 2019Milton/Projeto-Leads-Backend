@@ -1,5 +1,69 @@
 import { expect, test } from "bun:test";
-import { etapaFunilFormularioMeta, montarEventoMeta, valorNegocioLead, valorVendaInformado } from "./eventos-meta";
+import { createHash } from "node:crypto";
+import { etapaFunilFormularioMeta, montarEventoMeta, nomeSobrenomeMeta, valorNegocioLead, valorVendaInformado } from "./eventos-meta";
+
+const sha = (valor: string) => createHash("sha256").update(valor).digest("hex");
+const ACENTO_AGUDO = String.fromCharCode(0x301);
+const E_AGUDO = String.fromCharCode(0xe9);
+const A_AGUDO = String.fromCharCode(0xe1);
+
+test("nome do lead de site no formato fn/ln da Meta", () => {
+  expect(nomeSobrenomeMeta("  Ana   Paula da Silva-Souza ")).toEqual({ fn: "ana", ln: "silvasouza" });
+  expect(nomeSobrenomeMeta("D'" + "Avila Ramos")).toEqual({ fn: "davila", ln: "ramos" });
+  // Acento fica e sai na forma composta, venha como vier do navegador.
+  expect(nomeSobrenomeMeta("Jose" + ACENTO_AGUDO + " L" + A_AGUDO + "zaro")).toEqual({ fn: "jos" + E_AGUDO, ln: "l" + A_AGUDO + "zaro" });
+  expect(nomeSobrenomeMeta("Ana C.")).toEqual({ fn: "ana" });
+  expect(nomeSobrenomeMeta("Maria")).toEqual({ fn: "maria" });
+  expect(nomeSobrenomeMeta("  ")).toEqual({});
+  expect(nomeSobrenomeMeta(null)).toEqual({});
+});
+
+const leadSite = {
+  id: 7, plataforma: "site", origem: "meta", nome: "Ana Paula Souza", telefone: "(11) 98765-4321",
+  atribuicao: { fbc: "fb.1.1.abc" }
+};
+
+test("site: nome, sobrenome e país vão com hash em todas as etapas", () => {
+  for (const etapa of ["Lead", "Qualified Lead", "Closed Won"] as const) {
+    const { user_data } = montarEventoMeta({ lead: leadSite, etapa, agoraSegundos: 1 });
+    expect(user_data.fn).toEqual([sha("ana")]);
+    expect(user_data.ln).toEqual([sha("souza")]);
+    expect(user_data.country).toEqual([sha("br")]);
+    expect(user_data.ph).toEqual([sha("5511987654321")]);
+  }
+});
+
+test("site: sem nome não manda fn/ln; telefone de fora ou incompleto não manda país", () => {
+  const semNome = montarEventoMeta({ lead: { ...leadSite, nome: "" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(semNome.fn).toBeUndefined();
+  expect(semNome.ln).toBeUndefined();
+
+  const portugal = montarEventoMeta({ lead: { ...leadSite, telefone: "+351 912 345 678" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(portugal.ph).toEqual([sha("351912345678")]);
+  expect(portugal.country).toBeUndefined();
+
+  const incompleto = montarEventoMeta({ lead: { ...leadSite, telefone: "98765" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(incompleto.country).toBeUndefined();
+});
+
+test("site: telefone com zero à esquerda ou DDD 55 ganha o código do país", () => {
+  const comZero = montarEventoMeta({ lead: { ...leadSite, telefone: "011 98765-4321" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(comZero.ph).toEqual([sha("5511987654321")]);
+
+  const ddd55 = montarEventoMeta({ lead: { ...leadSite, telefone: "(55) 99999-8888" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(ddd55.ph).toEqual([sha("5555999998888")]);
+  expect(ddd55.country).toEqual([sha("br")]);
+
+  const completo = montarEventoMeta({ lead: { ...leadSite, telefone: "+55 55 99999-8888" }, etapa: "Lead", agoraSegundos: 1 }).user_data;
+  expect(completo.ph).toEqual([sha("5555999998888")]);
+});
+
+test("formulário e WhatsApp continuam sem nome/país (identificador exato basta)", () => {
+  const formulario = montarEventoMeta({ lead: { lead_id: "1", nome: "Ana Souza", telefone: "11987654321" }, etapa: "Qualified Lead", agoraSegundos: 1 });
+  expect(formulario.user_data).toEqual({ lead_id: "1" });
+  const whatsapp = montarEventoMeta({ lead: { ctwa_clid: "x", nome: "Ana Souza", telefone: "5511987654321" }, etapa: "Qualified Lead", wabaId: "1", agoraSegundos: 1 });
+  expect(whatsapp.user_data).toEqual({ ctwa_clid: "x", whatsapp_business_account_id: "1" });
+});
 
 test("etapas do funil só para lead de formulário, conforme o status", () => {
   expect(etapaFunilFormularioMeta({ lead_id: "1", status: "primeiro_contato" })).toBe("Contacted");
