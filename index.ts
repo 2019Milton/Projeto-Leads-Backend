@@ -2698,6 +2698,16 @@ import {
   escolherMiniaturaVideoMeta,
   larguraNativaVideoMeta,
 } from "./miniatura-video-meta";
+import {
+  atalhosPeriodoPainel,
+  criarCacheTemporario,
+  indicadoresAnunciosPainel,
+  montarLinhasCampanhasPainel,
+  normalizarPlataformaPainel,
+  resolverPeriodoPainel,
+  totalizarGastosPainel,
+  type GastoCampanhaPainel,
+} from "./painel-cliente-metricas";
 
 // Bloqueia SSRF nos endpoints que buscam uma URL fornecida pelo corretor
 // (upload de imagem/vídeo por link, "reaproveitar imagem/vídeo já publicado"):
@@ -6206,6 +6216,7 @@ const authMiddleware = async (c: any, next: any) => {
       const permitidoBasico = metodo === "GET" && (
         rota === "/usuarios/me" ||
         rota === "/painel-cliente/resumo" ||
+        rota === "/painel-cliente/metricas" ||
         rota === "/painel-cliente/financeiro"
       );
       const permitidoWhatsapp = userBanco.atendimento_whatsapp_habilitado === true && (
@@ -34997,6 +35008,266 @@ app.get("/painel-cliente/resumo", authMiddleware, async (c) => {
     },
     somente_leitura: user.atendimento_whatsapp_habilitado !== true
   });
+});
+
+// Painel do cliente: leads, fechados e números de anúncio do período escolhido
+// (hoje, ontem, 7 ou 30 dias, ou datas livres), com a campanha de onde vieram.
+// Fechado conta na data em que o lead foi marcado como fechado (lead_historico);
+// sem esse registro, na data do lead. Dias no fuso do Brasil, como os painéis de performance.
+const ORIGENS_ANUNCIO_PAINEL_SQL =
+  "('meta','facebook','instagram','google','tiktok','linkedin','kwai','pinterest','snapchat','microsoft')";
+const cacheAnunciosPainelCliente = criarCacheTemporario<{
+  gastos: GastoCampanhaPainel[];
+  plataformas: string[];
+  avisos: string[];
+}>(5 * 60 * 1000);
+
+async function carregarGastosAnunciosPainelCliente(
+  usuarioId: number,
+  inicio: string,
+  fim: string,
+  hoje: string
+) {
+  const campanhasUsuario = await client.query(
+    `
+    SELECT LOWER(COALESCE(plataforma, 'meta')) AS plataforma, campaign_id, nome
+    FROM campanhas
+    WHERE usuario_id = $1 AND campaign_id IS NOT NULL
+    ORDER BY id DESC
+    `,
+    [usuarioId]
+  );
+  // Só entra o gasto das campanhas desta conta na plataforma (as mesmas do painel do gestor).
+  const nomes = new Map<string, string>();
+  for (const row of campanhasUsuario.rows as any[]) {
+    const chave = `${normalizarPlataformaPainel(row.plataforma)}:${String(row.campaign_id)}`;
+    if (!nomes.has(chave)) nomes.set(chave, String(row.nome || ""));
+  }
+
+  const gastos: GastoCampanhaPainel[] = [];
+  const plataformas: string[] = [];
+  const avisos: string[] = [];
+  const adicionar = (plataforma: string, campaignId: string, investimento: number, cliques: number, impressoes: number) => {
+    const chave = `${plataforma}:${campaignId}`;
+    if (!nomes.has(chave)) return;
+    gastos.push({ plataforma, campaign_id: campaignId, nome: nomes.get(chave) || null, investimento, cliques, impressoes });
+  };
+
+  const tarefaMeta = (async () => {
+    const conexao = await client.query(
+      `SELECT access_token, conta_anuncios_id FROM meta_conexoes WHERE usuario_id = $1 ORDER BY id DESC LIMIT 1`,
+      [usuarioId]
+    );
+    const token = conexao.rows[0]?.access_token;
+    const contaNumero = normalizarIdContaAnunciosMeta(conexao.rows[0]?.conta_anuncios_id);
+    if (!token || !/^\d+$/.test(contaNumero)) return;
+    const conta = `act_${contaNumero}`;
+    try {
+      const timeRange = encodeURIComponent(JSON.stringify({ since: inicio, until: fim }));
+      const insights = await consultarInsightsMetaPaginados<any>(
+        `https://graph.facebook.com/v19.0/${conta}/insights?fields=campaign_id,spend,impressions,clicks&level=campaign&limit=500&time_range=${timeRange}&access_token=${token}`,
+        async (url) => (await fetch(url)).json()
+      );
+      for (const linha of insights.data || []) {
+        adicionar("meta", String(linha.campaign_id || ""), Number(linha.spend || 0), Number(linha.clicks || 0), Number(linha.impressions || 0));
+      }
+      plataformas.push("meta");
+    } catch (err: any) {
+      console.error("PAINEL CLIENTE: falha ao ler Meta", usuarioId, err?.message || err);
+      avisos.push("Não foi possível ler os números da Meta agora.");
+    }
+  })();
+
+  const externas: Array<[string, typeof carregarMetricasGoogleCampanhas, string]> = [
+    ["google", carregarMetricasGoogleCampanhas, "Google Ads"],
+    ["tiktok", carregarMetricasTikTokCampanhas, "TikTok Ads"],
+    ["linkedin", carregarMetricasLinkedInCampanhas, "LinkedIn Ads"],
+  ];
+  const tarefasExternas = externas.map(async ([plataforma, carregar, nome]) => {
+    const resultado = await carregar(usuarioId, inicio, fim, hoje);
+    if (!resultado.disponivel) {
+      // erro null = plataforma não conectada nesta conta; não é aviso.
+      if (resultado.erro) avisos.push(`Não foi possível ler os números do ${nome} agora.`);
+      return;
+    }
+    for (const [campaignId, metrica] of resultado.metricas) {
+      adicionar(plataforma, String(campaignId), Number(metrica.gasto || 0), Number(metrica.cliques || 0), Number(metrica.impressoes || 0));
+    }
+    plataformas.push(plataforma);
+  });
+
+  await Promise.all([tarefaMeta, ...tarefasExternas]);
+  return { gastos, plataformas, avisos };
+}
+
+app.get("/painel-cliente/metricas", authMiddleware, async (c) => {
+  const user: any = c.get("user");
+
+  if (user.modo_acesso !== "painel") {
+    return c.json({ error: "Esta rota é exclusiva do painel do cliente" }, 403);
+  }
+
+  const usuarioId = Number(user.id);
+  const hoje = dataCalendarioBrasil(new Date());
+  const resolvido = resolverPeriodoPainel(
+    c.req.query("periodo"),
+    c.req.query("inicio"),
+    c.req.query("fim"),
+    hoje
+  );
+  if (!resolvido.periodo) {
+    return c.json({ error: resolvido.erro }, 400);
+  }
+  const periodo = resolvido.periodo;
+  const atalhos = atalhosPeriodoPainel(hoje);
+
+  try {
+    const chaveCache = `${usuarioId}:${periodo.inicio}:${periodo.fim}`;
+    const forcar = c.req.query("atualizar") === "1";
+    const anunciosPromessa = (async () => {
+      const guardado = forcar ? null : cacheAnunciosPainelCliente.obter(chaveCache);
+      if (guardado) return guardado;
+      const dados = await carregarGastosAnunciosPainelCliente(usuarioId, periodo.inicio, periodo.fim, hoje);
+      // Falha passageira (token, rede) não fica guardada.
+      if (!dados.avisos.length) cacheAnunciosPainelCliente.guardar(chaveCache, dados);
+      return dados;
+    })();
+
+    const [contagens, porCampanha, anuncios] = await Promise.all([
+      client.query(
+        `
+        SELECT
+          COUNT(*) FILTER (WHERE dia = $2::date)::int AS hoje,
+          COUNT(*) FILTER (WHERE dia = $2::date - 1)::int AS ontem,
+          COUNT(*) FILTER (WHERE dia >= $2::date - 6)::int AS dias_7,
+          COUNT(*)::int AS dias_30,
+          (
+            SELECT to_char(MIN(criado_em AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM-DD')
+            FROM leads
+            WHERE usuario_id = $1
+          ) AS primeiro_lead
+        FROM (
+          SELECT (criado_em AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date AS dia
+          FROM leads
+          WHERE usuario_id = $1 AND criado_em >= $2::date - 31
+        ) l
+        WHERE dia BETWEEN $2::date - 29 AND $2::date
+        `,
+        [usuarioId, hoje]
+      ),
+      client.query(
+        `
+        WITH base AS (
+          SELECT
+            l.valor_negocio,
+            COALESCE(cp.id, cn.id) AS campanha_ref,
+            COALESCE(cp.nome, cn.nome) AS campanha_nome,
+            COALESCE(cp.plataforma, cn.plataforma) AS campanha_plataforma,
+            COALESCE(cp.campaign_id, cn.campaign_id) AS campaign_id,
+            CASE
+              WHEN COALESCE(cp.id, cn.id) IS NOT NULL THEN NULL
+              WHEN NULLIF(TRIM(l.campanha), '') IS NOT NULL THEN TRIM(l.campanha)
+              WHEN LOWER(COALESCE(l.origem, '')) = 'manual' THEN 'Cadastro manual'
+              ELSE 'Sem campanha identificada'
+            END AS rotulo,
+            (
+              COALESCE(cp.id, cn.id) IS NOT NULL
+              OR LOWER(TRIM(COALESCE(l.origem, ''))) IN ${ORIGENS_ANUNCIO_PAINEL_SQL}
+            ) AS de_anuncio,
+            (l.criado_em AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date AS dia_lead,
+            CASE WHEN l.status = 'fechado'
+              THEN (COALESCE(f.fechado_em, l.criado_em) AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date
+            END AS dia_fechado
+          FROM leads l
+          LEFT JOIN campanhas cp
+            ON cp.id = l.campanha_id AND cp.usuario_id = l.usuario_id
+          LEFT JOIN LATERAL (
+            SELECT c2.id, c2.nome, c2.plataforma, c2.campaign_id
+            FROM campanhas c2
+            WHERE l.campanha_id IS NULL
+              AND c2.usuario_id = l.usuario_id
+              AND c2.nome = l.campanha
+              AND c2.conta_anuncios_id = l.conta_anuncios_id
+            ORDER BY c2.id DESC
+            LIMIT 1
+          ) cn ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT MAX(h.criado_em) AS fechado_em
+            FROM lead_historico h
+            WHERE l.status = 'fechado'
+              AND h.lead_id = l.id
+              AND h.tipo = 'status'
+              AND h.descricao LIKE 'Lead marcado como FECHADO%'
+          ) f ON TRUE
+          WHERE l.usuario_id = $1
+            AND (l.criado_em >= $2::date - 1 OR l.status = 'fechado')
+        )
+        SELECT
+          campanha_ref, campanha_nome, campanha_plataforma, campaign_id, rotulo,
+          COUNT(*) FILTER (WHERE dia_lead BETWEEN $2::date AND $3::date)::int AS leads,
+          COUNT(*) FILTER (WHERE dia_lead BETWEEN $2::date AND $3::date AND de_anuncio)::int AS leads_anuncios,
+          COUNT(*) FILTER (WHERE dia_fechado BETWEEN $2::date AND $3::date)::int AS fechados,
+          COALESCE(SUM(valor_negocio) FILTER (WHERE dia_fechado BETWEEN $2::date AND $3::date), 0)::float AS valor_fechado
+        FROM base
+        GROUP BY campanha_ref, campanha_nome, campanha_plataforma, campaign_id, rotulo
+        HAVING COUNT(*) FILTER (WHERE dia_lead BETWEEN $2::date AND $3::date) > 0
+            OR COUNT(*) FILTER (WHERE dia_fechado BETWEEN $2::date AND $3::date) > 0
+        `,
+        [usuarioId, periodo.inicio, periodo.fim]
+      ),
+      anunciosPromessa,
+    ]);
+
+    const linhasLeads = porCampanha.rows as any[];
+    const soma = (campo: string) => linhasLeads.reduce((total, row) => total + (Number(row[campo]) || 0), 0);
+    const leadsTotal = soma("leads");
+    const leadsAnuncios = soma("leads_anuncios");
+    const fechadosTotal = soma("fechados");
+    const valorFechado = soma("valor_fechado");
+
+    const anunciosDisponiveis = anuncios.plataformas.length > 0;
+    const totais = totalizarGastosPainel(anuncios.gastos);
+    const indicadores = indicadoresAnunciosPainel({ ...totais, leadsAnuncios });
+    const campanhas = montarLinhasCampanhasPainel(linhasLeads, anuncios.gastos, anunciosDisponiveis);
+    const contagem = contagens.rows[0] || {};
+
+    return c.json({
+      atualizado_em: new Date().toISOString(),
+      hoje,
+      periodo,
+      // Antes desse dia a conta não registrava leads na plataforma: o investimento do
+      // período pode incluir gasto anterior, e o front avisa.
+      primeiro_lead_em: contagem.primeiro_lead || null,
+      atalhos: Object.fromEntries(
+        Object.entries(atalhos).map(([chave, intervalo]) => [
+          chave,
+          { ...intervalo, leads: Number(contagem[chave] || 0) },
+        ])
+      ),
+      leads: {
+        total: leadsTotal,
+        de_anuncios: leadsAnuncios,
+        sem_origem: Math.max(0, leadsTotal - leadsAnuncios),
+      },
+      fechados: { total: fechadosTotal, valor: valorFechado },
+      conversao: leadsTotal > 0 ? (fechadosTotal / leadsTotal) * 100 : null,
+      anuncios: {
+        disponivel: anunciosDisponiveis,
+        plataformas: anuncios.plataformas,
+        avisos: anuncios.avisos,
+        investimento: anunciosDisponiveis ? totais.investimento : null,
+        cliques: anunciosDisponiveis ? totais.cliques : null,
+        impressoes: anunciosDisponiveis ? totais.impressoes : null,
+        cpl: anunciosDisponiveis ? indicadores.cpl : null,
+        cpc: anunciosDisponiveis ? indicadores.cpc : null,
+        ctr: anunciosDisponiveis ? indicadores.ctr : null,
+      },
+      campanhas,
+    });
+  } catch (err: any) {
+    console.error("ERRO PAINEL CLIENTE METRICAS:", usuarioId, err?.message || err);
+    return c.json({ error: "Não foi possível carregar os números do período." }, 500);
+  }
 });
 
 app.put("/usuarios/me/senha", authMiddleware, async (c) => {
