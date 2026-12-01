@@ -4,6 +4,7 @@ import { salvarTokenMetaSemPerderVinculos } from "./meta-reautorizacao-segura";
 import { escolherInstagramDaContaAnuncios, extrairInstagramVinculadoPagina, resumirConsultaInstagramPagina } from "./meta-instagram-deteccao";
 ﻿import { Hono } from "hono@4";
 import { cors } from "hono/cors";
+import { migracaoGooglePerfil, registrarGooglePerfil } from "./google-perfil-rotas";
 import { capturaNome, normalizarNome, renderizarTextoBot, salvarNomeBot } from "./whatsapp-bot-variaveis";
 import { Pool } from "pg";
 import bcrypt from "bcryptjs";
@@ -6109,6 +6110,7 @@ const authMiddleware = async (c: any, next: any) => {
         COALESCE(u.somente_painel, false) AS somente_painel,
         COALESCE(u.atendimento_whatsapp_habilitado, false) AS atendimento_whatsapp_habilitado,
         COALESCE(u.whatsapp_multiplos_numeros_habilitado, false) AS whatsapp_multiplos_numeros_habilitado,
+        u.google_perfil_habilitado,
         COALESCE(u.voip_habilitado, false) AS voip_habilitado,
         COALESCE(u.voip_status, 'desativado') AS voip_status,
         u.voip_provedor,
@@ -29046,6 +29048,15 @@ await client.query(`
   ON plataforma_oauth_states (state_hash);
 `);
 
+await client.query(migracaoGooglePerfil);
+registrarGooglePerfil(app, {
+  db: client,
+  autenticar: authMiddleware,
+  limitar: limitarRequisicao,
+  frontendUrl: obterFrontendUrl,
+  sessaoValida: tokenPodeOperarContaCompleta,
+});
+
 await client.query(`
   CREATE TABLE IF NOT EXISTS meta_tos_aceites (
     id SERIAL PRIMARY KEY,
@@ -31541,6 +31552,8 @@ app.get("/usuarios/me", authMiddleware, async (c) => {
       user.atendimento_whatsapp_habilitado === true,
     whatsapp_multiplos_numeros_habilitado:
       user.whatsapp_multiplos_numeros_habilitado === true,
+    google_perfil_habilitado:
+      user.google_perfil_habilitado === true && user.modo_acesso === "conta",
     voip_habilitado: user.voip_habilitado === true,
     voip_status: user.voip_habilitado === true
       ? (user.voip_status || "aguardando_configuracao")
@@ -43932,6 +43945,7 @@ app.get("/admin/usuarios", authMiddleware, async (c) => {
         parceiro.email AS parceiro_email,
         COALESCE(u.ativo, true) AS ativo,
         COALESCE(u.whatsapp_multiplos_numeros_habilitado, false) AS whatsapp_multiplos_numeros_habilitado,
+        u.google_perfil_habilitado,
         COALESCE(ia.uso_mes, 0) AS ia_uso_mes,
         COALESCE(ia.custo_mes, 0) AS ia_custo_mes,
         COUNT(DISTINCT c.id) AS campanhas,
@@ -43989,6 +44003,7 @@ app.get("/admin/usuarios", authMiddleware, async (c) => {
         parceiro.email,
         u.ativo,
         u.whatsapp_multiplos_numeros_habilitado,
+        u.google_perfil_habilitado,
         ia.uso_mes,
         ia.custo_mes
       ORDER BY u.id ASC
