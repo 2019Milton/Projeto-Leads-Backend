@@ -5,6 +5,7 @@ import { escolherInstagramDaContaAnuncios, extrairInstagramVinculadoPagina, resu
 ﻿import { Hono } from "hono@4";
 import { cors } from "hono/cors";
 import { migracaoGooglePerfil, registrarGooglePerfil } from "./google-perfil-rotas";
+import { normalizarEntradaModelo, renderizarCriativoModelo, sugerirTextoAnuncio } from "./criativo-modelo";
 import { capturaNome, normalizarNome, renderizarTextoBot, salvarNomeBot } from "./whatsapp-bot-variaveis";
 import { Pool } from "pg";
 import bcrypt from "bcryptjs";
@@ -46620,6 +46621,46 @@ app.post("/ia/gerar-banner", authMiddleware, async (c) => {
   } catch (err) {
     console.error("GERAR BANNER EXCEPTION:", err);
     return c.json({ error: "Erro interno ao gerar criativo." }, 500);
+  }
+});
+
+// Criativo por modelo (sem IA): foto/print do anunciante + texto exato em caixas de destaque,
+// no formato checklist / preço / gancho. Não consome o limite de IA (não chama nenhum modelo).
+app.post("/criativos/modelo", authMiddleware, async (c) => {
+  try {
+    const user: any = c.get("user");
+    const limite = limitarRequisicao(c, `criativo-modelo:${user.id}`, 20, 60 * 1000);
+    if (limite) return limite;
+
+    const body = await c.req.json().catch(() => ({}));
+    const normalizado = normalizarEntradaModelo(body);
+    if ("erro" in normalizado) return c.json({ error: normalizado.erro }, 400);
+
+    let imagem: Buffer | null = null;
+    const imagemBruta = typeof body?.imagem_base64 === "string"
+      ? body.imagem_base64.replace(/^data:[^,]*,/, "")
+      : "";
+    if (imagemBruta) {
+      if (imagemBruta.length > 14_000_000) {
+        return c.json({ error: "A imagem é grande demais. Use uma de até 10 MB." }, 413);
+      }
+      imagem = Buffer.from(imagemBruta, "base64");
+      try {
+        await sharp(imagem, { limitInputPixels: 80_000_000 }).metadata();
+      } catch (_) {
+        return c.json({ error: "Não consegui ler essa imagem. Use um arquivo PNG, JPG ou WEBP." }, 400);
+      }
+    }
+
+    const png = await renderizarCriativoModelo(normalizado.entrada, imagem);
+    return c.json({
+      sucesso: true,
+      imagem_base64: png.toString("base64"),
+      sugestao_anuncio: sugerirTextoAnuncio(normalizado.entrada)
+    });
+  } catch (err) {
+    console.error("CRIATIVO MODELO EXCEPTION:", err instanceof Error ? err.message : "erro");
+    return c.json({ error: "Não foi possível montar o criativo agora. Tente novamente." }, 500);
   }
 });
 
