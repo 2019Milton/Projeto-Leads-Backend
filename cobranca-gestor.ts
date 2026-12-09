@@ -212,6 +212,59 @@ export function montarItensCobrancaGestor(params: {
   return { itens, total: totalItens(itens) };
 }
 
+// Lançamento manual do super admin com valor por cliente (Financeiro dos Usuários → Lançar
+// cobrança, quando o usuário é gestor): cada cliente marcado tem o próprio valor — o mesmo
+// para todos ou diferente por cliente. Não segue a regra do mês inteiro da fatura automática:
+// quem lança escolhe os clientes.
+export type ValorPorCliente = { cliente_id: number; valor: number };
+
+export const MAX_CLIENTES_POR_LANCAMENTO = 500;
+const MAX_VALOR_POR_CLIENTE = 1_000_000;
+
+export function lerValoresPorCliente(entrada: unknown): { valores: ValorPorCliente[] } | { erro: string } {
+  if (!Array.isArray(entrada) || !entrada.length) return { erro: "Marque ao menos um cliente" };
+  if (entrada.length > MAX_CLIENTES_POR_LANCAMENTO) return { erro: "Clientes demais em um só lançamento" };
+
+  const vistos = new Set<number>();
+  const valores: ValorPorCliente[] = [];
+  for (const bruto of entrada) {
+    const id = Number((bruto as any)?.cliente_id);
+    const valorBruto = (bruto as any)?.valor;
+    const valor = valorBruto === null || valorBruto === undefined || valorBruto === "" ? NaN : Number(valorBruto);
+    if (!Number.isInteger(id) || id <= 0) return { erro: "Cliente inválido no lançamento" };
+    if (vistos.has(id)) return { erro: "Cliente repetido no lançamento" };
+    if (!Number.isFinite(valor) || arredondarCentavos(valor) <= 0 || valor > MAX_VALOR_POR_CLIENTE) {
+      return { erro: "Informe um valor maior que zero para cada cliente marcado" };
+    }
+    vistos.add(id);
+    valores.push({ cliente_id: id, valor: arredondarCentavos(valor) });
+  }
+  return { valores };
+}
+
+// Uma linha por cliente, em ordem alfabética: é o detalhe que o gestor vê no Financeiro dele.
+export function montarItensPorCliente(valores: ValorPorCliente[], clientes: ClienteCobrado[]): ItemCobranca[] {
+  const porId = new Map((clientes || []).map((cliente) => [Number(cliente.cliente_id), cliente]));
+  return valores
+    .map((entrada) => {
+      const cliente = porId.get(entrada.cliente_id);
+      const nome = String(cliente?.nome || cliente?.email || `Cliente ${entrada.cliente_id}`).trim();
+      return {
+        tipo: "clientes" as const,
+        descricao: `Cliente gerenciado — ${nome}`,
+        cliente_id: entrada.cliente_id,
+        quantidade: 1,
+        valor_unitario: entrada.valor,
+        valor_total: entrada.valor,
+        detalhes: { clientes: [{ cliente_id: entrada.cliente_id, nome, email: cliente?.email || null }] },
+        interno: null,
+        _nome: nome,
+      };
+    })
+    .sort((a, b) => a._nome.localeCompare(b._nome, "pt-BR"))
+    .map(({ _nome, ...item }) => item);
+}
+
 // Quanto sai de desconto (em % ou R$) sobre uma base, nunca mais que a própria base.
 export function valorDescontoSobre(base: number, tipo: string, valor: number | null | undefined) {
   const valorBase = Math.max(Number(base) || 0, 0);

@@ -4,8 +4,10 @@ import {
   competenciaAnterior,
   inicioCobrancaGestor,
   itensVisiveisAoGestor,
+  lerValoresPorCliente,
   manterAjusteAoRecalcular,
   montarItensCobrancaGestor,
+  montarItensPorCliente,
   nomeCompetencia,
   resolverConfigCobrancaGestor,
   totalItens,
@@ -105,4 +107,43 @@ test("o gestor não vê custo do provedor nem margem", () => {
   expect(JSON.stringify(visiveis)).not.toContain("custo_provedor");
   expect(JSON.stringify(visiveis)).not.toContain("margem");
   expect(visiveis[visiveis.length - 1].valor_total).toBe(itens[itens.length - 1].valor_total);
+});
+
+test("lançamento por cliente: valor próprio de cada cliente, uma linha por cliente em ordem alfabética", () => {
+  const lidos = lerValoresPorCliente([
+    { cliente_id: 31, valor: "150" },
+    { cliente_id: 29, valor: 99.999 },
+  ]);
+  if ("erro" in lidos) throw new Error(lidos.erro);
+  const itens = montarItensPorCliente(lidos.valores, [
+    { cliente_id: 29, nome: "Maná Suplementos", email: "m@x.com" },
+    { cliente_id: 31, nome: "", email: "tvc@x.com" },
+  ]);
+  expect(itens.map((i) => i.descricao)).toEqual(["Cliente gerenciado — Maná Suplementos", "Cliente gerenciado — tvc@x.com"]);
+  expect(itens.map((i) => i.valor_total)).toEqual([100, 150]);
+  expect(itens.every((i) => i.tipo === "clientes" && i.quantidade === 1 && i.cliente_id !== null)).toBe(true);
+  expect(itens[0].detalhes).toEqual({ clientes: [{ cliente_id: 29, nome: "Maná Suplementos", email: "m@x.com" }] });
+  expect(totalItens(itens)).toBe(250);
+  expect(Object.keys(itens[0])).not.toContain("_nome");
+});
+
+test("lançamento por cliente: recusa lista vazia, cliente repetido e valor vazio, zero ou negativo", () => {
+  expect(lerValoresPorCliente([])).toEqual({ erro: "Marque ao menos um cliente" });
+  expect(lerValoresPorCliente(null)).toEqual({ erro: "Marque ao menos um cliente" });
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: 10 }, { cliente_id: 1, valor: 20 }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: "" }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: 0 }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: 0.004 }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: -5 }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: "abc", valor: 5 }])).toBe(true);
+  expect("erro" in lerValoresPorCliente([{ cliente_id: 1, valor: 2_000_000 }])).toBe(true);
+});
+
+test("editar o valor de um lançamento por cliente vira ajuste e o detalhe continua fechando", () => {
+  const lidos = lerValoresPorCliente([{ cliente_id: 1, valor: 100 }, { cliente_id: 2, valor: 100 }]);
+  if ("erro" in lidos) throw new Error(lidos.erro);
+  const itens = montarItensPorCliente(lidos.valores, [{ cliente_id: 1, nome: "A" }, { cliente_id: 2, nome: "B" }]);
+  const ajustados = aplicarAjusteManual(itens, 180);
+  expect(ajustados[ajustados.length - 1]).toMatchObject({ tipo: "ajuste", descricao: "Desconto", valor_total: -20 });
+  expect(totalItens(ajustados)).toBe(180);
 });

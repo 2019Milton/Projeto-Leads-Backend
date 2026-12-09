@@ -233,8 +233,10 @@ import {
   competenciaValida,
   inicioCobrancaGestor,
   itensVisiveisAoGestor,
+  lerValoresPorCliente,
   manterAjusteAoRecalcular,
   montarItensCobrancaGestor,
+  montarItensPorCliente,
   nomeCompetencia,
   resolverConfigCobrancaGestor,
   totalItens,
@@ -25516,7 +25518,8 @@ function linhaFinanceiroParaJson(linha: any) {
   };
 }
 
-// Itens da fatura (só os lançamentos automáticos do gestor têm). incluirInterno: custo do
+// Itens da fatura (fatura automática do gestor e lançamento manual por cliente; os outros
+// lançamentos manuais não têm). incluirInterno: custo do
 // provedor e margem do VoIP — só para o super admin.
 async function itensDosLancamentos(ids: number[], incluirInterno: boolean) {
   const mapa = new Map<number, any[]>();
@@ -25774,7 +25777,56 @@ app.get("/admin/financeiro/usuarios/:usuarioId/lancamentos", authMiddleware, asy
   }
 });
 
+// 🔹 Admin — clientes atuais de um gestor, para lançar a cobrança com valor por cliente.
+// Para quem não é gestor devolve gestor: false (o formulário fica só com o valor único).
+app.get("/admin/financeiro/usuarios/:usuarioId/clientes-gestor", authMiddleware, async (c) => {
+  try {
+    const user: any = c.get("user");
+    if (user.tipo !== "super_admin") {
+      return c.json({ error: "Acesso negado" }, 403);
+    }
+
+    const usuarioId = Number(c.req.param("usuarioId"));
+    if (!Number.isInteger(usuarioId) || usuarioId <= 0) return c.json({ error: "Usuário inválido" }, 400);
+
+    const usuario = await client.query("SELECT tipo FROM usuarios WHERE id = $1", [usuarioId]);
+    if (!usuario.rows.length) return c.json({ error: "Usuário não encontrado" }, 404);
+    if (usuario.rows[0].tipo !== "trafego_pago") return c.json({ gestor: false, clientes: [] });
+
+    const [padrao, especificaRes, clientesRes] = await Promise.all([
+      obterPadraoCobrancaGestor(),
+      client.query("SELECT * FROM cobranca_gestor_config WHERE gestor_id = $1", [usuarioId]),
+      client.query(
+        `SELECT id,
+                NULLIF(TRIM(COALESCE(nome, '') || ' ' || COALESCE(sobrenome, '')), '') AS nome,
+                email, ativo
+         FROM usuarios
+         WHERE admin_id = $1
+         ORDER BY nome NULLS LAST, sobrenome NULLS LAST, email, id`,
+        [usuarioId]
+      )
+    ]);
+    const config = resolverConfigCobrancaGestor(padrao, especificaRes.rows[0] || null);
+
+    return c.json({
+      gestor: true,
+      valor_por_cliente_brl: config.valor_por_cliente_brl,
+      clientes: clientesRes.rows.map((linha: any) => ({
+        id: Number(linha.id),
+        nome: linha.nome || linha.email || `Cliente ${linha.id}`,
+        email: linha.email || null,
+        ativo: linha.ativo !== false
+      }))
+    });
+  } catch (err) {
+    console.error("ERRO GET /admin/financeiro/usuarios/:usuarioId/clientes-gestor:", err);
+    return c.json({ error: "Erro ao carregar os clientes do gestor" }, 500);
+  }
+});
+
 // 🔹 Admin — lança (ou atualiza, se já existir pro mesmo usuário+mês) a cobrança do mês.
+// Com `clientes` ([{ cliente_id, valor }], só para gestor): o valor é a soma dos clientes e
+// cada um vira uma linha do detalhe que o gestor vê no Financeiro dele.
 app.post("/admin/financeiro/lancamentos", authMiddleware, async (c) => {
   try {
     const user: any = c.get("user");
@@ -25782,10 +25834,11 @@ app.post("/admin/financeiro/lancamentos", authMiddleware, async (c) => {
       return c.json({ error: "Acesso negado" }, 403);
     }
 
-    const { usuario_id, mes_referencia, valor, observacao, pix_chave } = await c.req.json();
+    const { usuario_id, mes_referencia, valor, observacao, pix_chave, clientes } = await c.req.json();
 
     const usuarioId = Number(usuario_id);
-    const valorNumero = Number(valor);
+    let valorNumero = Number(valor);
+    let itens: ItemCobranca[] = [];
 
     if (!Number.isFinite(usuarioId)) {
       return c.json({ error: "Usuário inválido" }, 400);
@@ -25793,6 +25846,43 @@ app.post("/admin/financeiro/lancamentos", authMiddleware, async (c) => {
     if (!mes_referencia || !/^\d{4}-\d{2}(-\d{2})?$/.test(String(mes_referencia))) {
       return c.json({ error: "Mês de referência inválido" }, 400);
     }
+
+    if (clientes !== undefined && clientes !== null) {
+      const lidos = lerValoresPorCliente(clientes);
+      if ("erro" in lidos) return c.json({ error: lidos.erro }, 400);
+
+      const gestor = await client.query("SELECT tipo FROM usuarios WHERE id = $1", [usuarioId]);
+      if (gestor.rows[0]?.tipo !== "trafego_pago") {
+        return c.json({ error: "Valor por cliente só vale para gestor de tráfego" }, 400);
+      }
+
+      // Só cliente que é (ou já foi) deste gestor; o nome vem do banco, não do navegador.
+      const ids = lidos.valores.map((entrada) => entrada.cliente_id);
+      const encontrados = await client.query(
+        `SELECT u.id,
+                NULLIF(TRIM(COALESCE(u.nome, '') || ' ' || COALESCE(u.sobrenome, '')), '') AS nome,
+                u.email
+         FROM usuarios u
+         WHERE u.id = ANY($1::int[])
+           AND (u.admin_id = $2
+                OR EXISTS (SELECT 1 FROM gestor_vinculos v WHERE v.cliente_id = u.id AND v.gestor_id = $2))`,
+        [ids, usuarioId]
+      );
+      if (encontrados.rows.length !== ids.length) {
+        return c.json({ error: "Algum cliente marcado não é deste gestor. Recarregue a lista e tente de novo." }, 400);
+      }
+
+      itens = montarItensPorCliente(
+        lidos.valores,
+        encontrados.rows.map((linha: any) => ({
+          cliente_id: Number(linha.id),
+          nome: linha.nome || linha.email || `Cliente ${linha.id}`,
+          email: linha.email || null
+        }))
+      );
+      valorNumero = totalItens(itens);
+    }
+
     if (!Number.isFinite(valorNumero) || valorNumero <= 0) {
       return c.json({ error: "Informe um valor válido" }, 400);
     }
@@ -25809,25 +25899,40 @@ app.post("/admin/financeiro/lancamentos", authMiddleware, async (c) => {
       ? String(mes_referencia)
       : `${String(mes_referencia)}-01`;
 
-    const result = await client.query(
-      `INSERT INTO financeiro_lancamentos (usuario_id, mes_referencia, valor, observacao, pix_chave, pix_tipo)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (usuario_id, mes_referencia)
-       DO UPDATE SET valor = EXCLUDED.valor, observacao = EXCLUDED.observacao,
-                     pix_chave = EXCLUDED.pix_chave, pix_tipo = EXCLUDED.pix_tipo
-       WHERE financeiro_lancamentos.origem = 'manual'
-       RETURNING id, usuario_id, mes_referencia, valor, status,
-                 comprovante_dados, comprovante_enviado_em, nf_dados, nf_enviada_em,
-                 observacao, pix_chave, pix_tipo, criado_em`,
-      [usuarioId, dataReferencia, valorNumero, textoOpcional(observacao) || null,
-       chavePix?.valor || null, chavePix?.tipo || null]
-    );
+    const conn = await client.connect();
+    let linha: any = null;
+    try {
+      await conn.query("BEGIN");
+      const result = await conn.query(
+        `INSERT INTO financeiro_lancamentos (usuario_id, mes_referencia, valor, observacao, pix_chave, pix_tipo)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (usuario_id, mes_referencia)
+         DO UPDATE SET valor = EXCLUDED.valor, observacao = EXCLUDED.observacao,
+                       pix_chave = EXCLUDED.pix_chave, pix_tipo = EXCLUDED.pix_tipo
+         WHERE financeiro_lancamentos.origem = 'manual'
+         RETURNING id, usuario_id, mes_referencia, valor, status,
+                   comprovante_dados, comprovante_enviado_em, nf_dados, nf_enviada_em,
+                   observacao, pix_chave, pix_tipo, criado_em, origem`,
+        [usuarioId, dataReferencia, valorNumero, textoOpcional(observacao) || null,
+         chavePix?.valor || null, chavePix?.tipo || null]
+      );
+      linha = result.rows[0] || null;
+      // Relançar na mesma data troca o detalhe junto com o valor (sem valor por cliente, o
+      // lançamento fica sem detalhe) — os itens têm sempre de somar o valor.
+      if (linha) await substituirItensLancamento(conn, Number(linha.id), itens);
+      await conn.query("COMMIT");
+    } catch (erroQuery) {
+      await conn.query("ROLLBACK").catch(() => {});
+      throw erroQuery;
+    } finally {
+      conn.release();
+    }
 
-    if (!result.rows.length) {
+    if (!linha) {
       return c.json({ error: "Nessa data já existe a fatura automática deste gestor. Edite a fatura em vez de lançar outra." }, 409);
     }
 
-    return c.json(linhaFinanceiroParaJson(result.rows[0]));
+    return c.json({ ...linhaFinanceiroParaJson(linha), itens });
   } catch (err) {
     console.error("ERRO POST /admin/financeiro/lancamentos:", err);
     return c.json({ error: "Erro ao lançar cobrança" }, 500);
@@ -25880,9 +25985,10 @@ app.put("/admin/financeiro/lancamentos/:id", authMiddleware, async (c) => {
          chavePix?.valor || null, chavePix?.tipo || null, id]
       );
 
-      // Fatura do gestor: o valor é a soma dos itens. Valor novo vira um item "ajuste" com a
-      // diferença (desconto ou acréscimo), para o detalhe que o gestor vê continuar fechando.
-      if (result.rows[0]?.origem === "cobranca_gestor") {
+      // Lançamento com detalhe (fatura automática do gestor ou lançamento por cliente): o valor
+      // é a soma dos itens. Valor novo vira um item "ajuste" com a diferença (desconto ou
+      // acréscimo), para o detalhe que o gestor vê continuar fechando.
+      if (result.rows.length) {
         const itensAtuais = (await itensDosLancamentos([id], true)).get(id) || [];
         if (itensAtuais.length && totalItens(itensAtuais) !== Number(valorNumero.toFixed(2))) {
           await substituirItensLancamento(conn, id, aplicarAjusteManual(itensAtuais as ItemCobranca[], valorNumero));
