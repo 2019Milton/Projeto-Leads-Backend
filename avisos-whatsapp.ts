@@ -19,6 +19,8 @@ export type AvisoWhatsApp = {
   quando: string;
   frequencia: string;
   respeitaPreferenciaUsuario: boolean;
+  // Avisos que saem mesmo com a conta já desativada (ex.: aviso de desativação).
+  aceitaUsuarioInativo?: boolean;
 };
 
 export const AVISOS_WHATSAPP = [
@@ -111,6 +113,15 @@ export const AVISOS_WHATSAPP = [
     respeitaPreferenciaUsuario: false,
   },
   {
+    chave: "conta_desativada",
+    nome: "Conta desativada",
+    grupo: "conta",
+    quando: "Conta desativada pelo administrador. Informa as integrações que foram desconectadas.",
+    frequencia: "Uma vez por desativação",
+    respeitaPreferenciaUsuario: false,
+    aceitaUsuarioInativo: true,
+  },
+  {
     chave: "suporte_nova_mensagem",
     nome: "Nova mensagem no suporte",
     grupo: "administracao",
@@ -185,7 +196,7 @@ export function decidirAvisoWhatsApp(
   if (!marcado) {
     return { envia: false, marcado, motivo: escolha === false ? "desligado_no_painel" : "fora_do_padrao" };
   }
-  if (usuario.ativo === false) return { envia: false, marcado, motivo: "inativo" };
+  if (usuario.ativo === false && !aviso.aceitaUsuarioInativo) return { envia: false, marcado, motivo: "inativo" };
   if (aviso.respeitaPreferenciaUsuario && usuario.notif_whatsapp_lead === false) {
     return { envia: false, marcado, motivo: "desligado_pelo_usuario" };
   }

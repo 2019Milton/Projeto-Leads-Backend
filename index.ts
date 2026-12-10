@@ -7519,11 +7519,44 @@ app.put("/admin/usuarios/:id/status", authMiddleware, async (c) => {
 
     const ativo = body.ativo;
 
+    const alvoAtual: any = await client.query(
+      `SELECT id, nome, whatsapp, COALESCE(ativo, true) AS ativo FROM usuarios WHERE id = $1`,
+      [id]
+    );
+
+    if (!alvoAtual.rows.length) {
+      return c.json({ error: "Usuário não encontrado" }, 404);
+    }
+
+    const alvo = alvoAtual.rows[0];
+
     await client.query(`
       UPDATE usuarios
       SET ativo = $1
       WHERE id = $2
     `, [ativo, id]);
+
+    // Só desconecta e avisa na transição ativo -> inativo (evita aviso repetido).
+    if (ativo === false && alvo.ativo === true) {
+      try {
+        const { desconectadas, pendentesProvedor } =
+          await desconectarIntegracoesUsuario(alvo.id);
+        const avisoEnviado =
+          await avisarDesativacaoUsuario(alvo, desconectadas, pendentesProvedor);
+
+        return c.json({
+          success: true,
+          desconectadas,
+          pendentes_provedor: pendentesProvedor,
+          aviso_enviado: avisoEnviado
+        });
+      } catch (err) {
+        console.error("ERRO DESCONECTAR INTEGRACOES NA DESATIVACAO:", err);
+        return c.json({
+          error: "Conta desativada, mas houve erro ao desconectar as integrações. Verifique os logs."
+        }, 500);
+      }
+    }
 
     return c.json({
       success: true
@@ -7578,6 +7611,197 @@ app.put("/admin/usuarios/:id/whatsapp-multiplos-numeros", authMiddleware, async 
   }
 });
 
+
+// 🔌 Desativação de conta: remove as integrações do usuário e avisa por WhatsApp.
+const ROTULO_INTEGRACAO_DESATIVACAO: Record<string, string> = {
+  meta: "Meta (Facebook/Instagram)",
+  google: "Google Ads",
+  tiktok: "TikTok Ads",
+  linkedin: "LinkedIn Ads",
+  whatsapp: "WhatsApp Business",
+};
+
+// Remove todas as integrações do usuário. Revoga no provedor quando a API permite
+// (Meta, Google, LinkedIn) e apaga os tokens locais. Não lança erro por plataforma:
+// uma falha não impede as outras nem a desativação.
+// Verdadeiro se o mesmo token/refresh token aparece em outro usuário. Nesse caso a
+// revogação não é feita, para não derrubar o acesso de outra conta da plataforma.
+async function credencialCompartilhada(usuarioId: number, token: string): Promise<boolean> {
+  const r: any = await client.query(
+    `SELECT 1 FROM plataforma_conexoes
+       WHERE usuario_id <> $1 AND (access_token = $2 OR refresh_token = $2)
+     UNION ALL
+     SELECT 1 FROM meta_conexoes WHERE usuario_id <> $1 AND access_token = $2
+     LIMIT 1`,
+    [usuarioId, token]
+  );
+  return r.rows.length > 0;
+}
+
+// Verdadeiro se outro usuário da plataforma conectou a mesma WABA (conta WhatsApp Business).
+async function wabaUsadaPorOutroUsuario(usuarioId: number, wabaId: string): Promise<boolean> {
+  const r: any = await client.query(
+    `SELECT 1 FROM plataforma_conexoes
+       WHERE plataforma = 'whatsapp' AND usuario_id <> $1 AND dados_conta->>'waba_id' = $2
+     LIMIT 1`,
+    [usuarioId, wabaId]
+  );
+  return r.rows.length > 0;
+}
+
+async function desconectarIntegracoesUsuario(usuarioId: number) {
+  const desconectadas: string[] = [];
+  const pendentesProvedor: string[] = [];
+
+  const metaLegada: any = await client.query(
+    `SELECT access_token FROM meta_conexoes WHERE usuario_id = $1 ORDER BY id DESC LIMIT 1`,
+    [usuarioId]
+  );
+  const conexoes: any = await client.query(
+    `SELECT plataforma, access_token, refresh_token, token_expira_em, dados_conta
+     FROM plataforma_conexoes
+     WHERE usuario_id = $1 AND plataforma <> 'formulario'`,
+    [usuarioId]
+  );
+
+  const porPlataforma = new Map<string, any>();
+  for (const row of conexoes.rows) porPlataforma.set(row.plataforma, row);
+  if (metaLegada.rows.length && !porPlataforma.has("meta")) {
+    porPlataforma.set("meta", { plataforma: "meta", access_token: null });
+  }
+
+  for (const [plataforma, row] of porPlataforma) {
+    const rotulo = ROTULO_INTEGRACAO_DESATIVACAO[plataforma] || plataforma;
+    let revogouNoProvedor = false;
+    try {
+      if (plataforma === "meta") {
+        const token = metaLegada.rows[0]?.access_token || row.access_token;
+        if (token && !(await credencialCompartilhada(usuarioId, token))) {
+          const r = await fetch("https://graph.facebook.com/v19.0/me/permissions", {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!r.ok) throw new Error(`Meta respondeu ${r.status}`);
+          revogouNoProvedor = true;
+        }
+        if (!revogouNoProvedor) pendentesProvedor.push(rotulo);
+      } else if (plataforma === "google") {
+        const token = row.refresh_token || row.access_token;
+        if (token && !(await credencialCompartilhada(usuarioId, token))) {
+          const r = await fetch("https://oauth2.googleapis.com/revoke", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token }).toString(),
+          });
+          if (!r.ok) throw new Error(`Google respondeu ${r.status}`);
+          revogouNoProvedor = true;
+        }
+        if (!revogouNoProvedor) pendentesProvedor.push(rotulo);
+      } else if (plataforma === "tiktok") {
+        // Revoga só este token do usuário (endpoint v2 do TikTok). Não há documentação
+        // confirmada para tokens do Marketing API; se a Meta/TikTok recusar, cai no aviso manual.
+        const token = row.access_token;
+        const clientKey = Bun.env.TIKTOK_ADS_APP_ID;
+        const clientSecret = Bun.env.TIKTOK_ADS_APP_SECRET;
+        if (token && clientKey && clientSecret && !(await credencialCompartilhada(usuarioId, token))) {
+          const r = await fetch("https://open.tiktokapis.com/v2/oauth/revoke/", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ client_key: clientKey, client_secret: clientSecret, token }).toString(),
+          });
+          const corpo: any = await r.json().catch(() => ({}));
+          if (!r.ok || corpo?.error) {
+            throw new Error(`TikTok respondeu ${r.status}: ${JSON.stringify(corpo)}`);
+          }
+          revogouNoProvedor = true;
+        }
+        if (!revogouNoProvedor) pendentesProvedor.push(rotulo);
+      } else if (plataforma === "whatsapp") {
+        // Remove a inscrição do app na WABA. Só é feito se nenhum outro usuário da
+        // plataforma usa a mesma WABA/número e se não for o token de sistema compartilhado.
+        const wabaId = normalizarIdMeta(row.dados_conta?.waba_id);
+        const token = row.access_token;
+        const tokenSistema = Bun.env.WHATSAPP_SYSTEM_USER_TOKEN;
+        if (
+          wabaId &&
+          token &&
+          token !== tokenSistema &&
+          !(await credencialCompartilhada(usuarioId, token)) &&
+          !(await wabaUsadaPorOutroUsuario(usuarioId, wabaId))
+        ) {
+          const r = await fetch(
+            `https://graph.facebook.com/${WHATSAPP_CLOUD_API_VERSION}/${wabaId}/subscribed_apps`,
+            { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }
+          );
+          const corpo = await lerRespostaMeta(r);
+          if (!r.ok) throw new Error(`Meta (WhatsApp) respondeu ${r.status}: ${JSON.stringify(corpo)}`);
+          revogouNoProvedor = true;
+        }
+        if (!revogouNoProvedor) pendentesProvedor.push(rotulo);
+      } else if (plataforma === "linkedin") {
+        const subscriptionId = textoOpcional(row.dados_conta?.lead_notification_id);
+        if (row.access_token && subscriptionId) {
+          const token = await obterAccessTokenLinkedInValido(
+            usuarioId, row.access_token, row.refresh_token, row.token_expira_em
+          );
+          const removida = await linkedinFetch(
+            `/leadNotifications/${encodeURIComponent(subscriptionId)}`, token, { method: "DELETE" }
+          );
+          if (!removida.ok && removida.status !== 404) {
+            throw new Error(`LinkedIn respondeu ${removida.status}`);
+          }
+        }
+        pendentesProvedor.push(rotulo);
+      } else {
+        // Demais plataformas: os tokens são apagados aqui; a revogação no
+        // provedor fica com o próprio usuário.
+        pendentesProvedor.push(rotulo);
+      }
+    } catch (err) {
+      console.error(`[desativacao] erro ao revogar ${plataforma} do usuario ${usuarioId}:`, err);
+      if (!pendentesProvedor.includes(rotulo)) pendentesProvedor.push(rotulo);
+    }
+    desconectadas.push(rotulo);
+  }
+
+  await client.query(
+    `DELETE FROM plataforma_conexoes WHERE usuario_id = $1 AND plataforma <> 'formulario'`,
+    [usuarioId]
+  );
+  await client.query(`DELETE FROM meta_conexoes WHERE usuario_id = $1`, [usuarioId]);
+  await client.query(`UPDATE whatsapp_bot_config SET ativo = false WHERE usuario_id = $1`, [usuarioId]);
+
+  return { desconectadas, pendentesProvedor };
+}
+
+async function avisarDesativacaoUsuario(
+  alvo: { id: number; nome: string | null },
+  desconectadas: string[],
+  pendentesProvedor: string[]
+) {
+  const lista = desconectadas.length
+    ? desconectadas.map((nome) => `• ${nome}`).join("\n")
+    : "• Nenhuma integração estava conectada.";
+
+  let mensagem =
+    `Olá${alvo.nome ? `, ${alvo.nome}` : ""}.\n\n` +
+    `Sua conta na Plataforma de Leads foi desativada.\n\n` +
+    `Por segurança, a plataforma não tem mais acesso às seguintes contas conectadas:\n${lista}\n\n`;
+
+  if (pendentesProvedor.length) {
+    mensagem +=
+      `Para remover o acesso também do lado de cada uma, revogue-o nas configurações da conta: ` +
+      `${[...new Set(pendentesProvedor)].join(", ")}.\n\n`;
+  }
+
+  mensagem +=
+    `Seus dados foram preservados. Para voltar a usar a plataforma, fale com o administrador. ` +
+    `As contas precisarão ser conectadas novamente.`;
+
+  // Passa pelo painel de avisos (destinatário/log). Aceita conta inativa só para este aviso.
+  const resultado = await enviarAvisoWhatsApp("conta_desativada", alvo.id, mensagem);
+  return resultado.enviado;
+}
 
 app.put("/admin/usuarios/:id/vinculo", authMiddleware, async (c) => {
 
@@ -46938,42 +47162,7 @@ app.put("/admin/railway-billing", authMiddleware, async (c) => {
 });
 
 
-app.put("/admin/usuarios/:id/status", authMiddleware, async (c) => {
 
-  try {
-
-    const user: any = c.get("user");
-
-    if (user.tipo !== "super_admin") {
-      return c.json({ error: "Acesso negado" }, 403);
-    }
-
-    const id = c.req.param("id");
-
-    const { ativo } = await c.req.json();
-
-    await client.query(
-      `
-      UPDATE usuarios
-      SET ativo = $1
-      WHERE id = $2
-      `,
-      [ativo, id]
-    );
-
-    return c.json({
-      sucesso: true
-    });
-
-  } catch (err) {
-
-    console.error("ERRO STATUS USUARIO:", err);
-
-    return c.json({
-      error: "Erro ao alterar status do usuário"
-    }, 500);
-  }
-});
 
 
 // 🛡️ ADMIN - CRIAR USUÁRIO

@@ -16,10 +16,10 @@ const suporte = avisoWhatsAppPorChave("suporte_nova_mensagem")!;
 const corretor = { tipo: "corretor", ativo: true, whatsapp: "(21) 99999-0000", notif_whatsapp_lead: true };
 const admin = { ...corretor, tipo: "super_admin" };
 
-test("catálogo: chaves únicas e os 15 avisos levantados", () => {
+test("catálogo: chaves únicas e os 16 avisos (15 levantados + conta desativada)", () => {
   const chaves = AVISOS_WHATSAPP.map((a) => a.chave);
   expect(new Set(chaves).size).toBe(chaves.length);
-  expect(chaves.length).toBe(15);
+  expect(chaves.length).toBe(16);
   expect(AVISOS_WHATSAPP.filter((a) => a.grupo === "administracao").map((a) => a.chave)).toEqual([
     "suporte_nova_mensagem",
     "ia_sem_credito",
@@ -45,6 +45,9 @@ test("inativo não recebe nada, nem marcado", () => {
   const inativo = { ...corretor, ativo: false };
   expect(decidirAvisoWhatsApp(novoLead, inativo, null)).toEqual({ envia: false, marcado: true, motivo: "inativo" });
   expect(decidirAvisoWhatsApp(suporte, { ...admin, ativo: false }, true).motivo).toBe("inativo");
+  // aviso de desativação sai mesmo com a conta já inativa (é a última mensagem da conta)
+  const desativada = avisoWhatsAppPorChave("conta_desativada")!;
+  expect(decidirAvisoWhatsApp(desativada, inativo, null)).toEqual({ envia: true, marcado: true, motivo: "recebe" });
   // ativo null (coluna antiga) conta como ativo, igual ao COALESCE(ativo, true) do resto do sistema
   expect(decidirAvisoWhatsApp(novoLead, { ...corretor, ativo: null }, null).envia).toBe(true);
 });
