@@ -41,14 +41,18 @@ Opção C (parceiro autorizado):
 
 Use com cuidado: descreva só o que o sistema faz de fato hoje. Como a integração ainda é esqueleto, diga que o acesso é solicitado para a integração planejada.
 
-> Plataforma de gestão de campanhas de mídia paga para clientes (gestores de tráfego e seus anunciantes). Pretendemos ler contas de anunciante, campanhas, grupos, anúncios, métricas e identidades, criar e alterar campanhas e anúncios com os criativos aprovados pelo cliente, e receber leads gerados pelos anúncios por webhook para o CRM da própria plataforma. Dados pessoais de leads são tratados conforme a LGPD, com política de privacidade publicada em [seu domínio]/privacidade.
+> Plataforma de gestão de campanhas de mídia paga para clientes (gestores de tráfego e seus anunciantes). Pretendemos ler contas de anunciante, campanhas, grupos, anúncios, métricas e identidades, criar e alterar campanhas e anúncios com os criativos aprovados pelo cliente, e receber leads gerados pelos anúncios por webhook para o CRM da própria plataforma. Dados pessoais de leads são tratados conforme a LGPD, com política de privacidade publicada em https://plataformadeleads.com.br/?legal=privacidade (também há Termos de Serviço e Exclusão de Dados na mesma página).
 
 ## 4. Dados técnicos para informar
 
 - [ ] URL de callback OAuth: `https://<seu-dominio>/auth/kwai/callback`
 - [ ] URL do webhook de leads: `https://<seu-dominio>/webhook/kwai`
-- [ ] Domínio do site e política de privacidade publicada
+- [x] Site: https://plataformadeleads.com.br (no ar)
+- [x] Política de privacidade: https://plataformadeleads.com.br/?legal=privacidade (no ar; texto ainda não revisado por advogado)
+- [x] Termos de Serviço e Exclusão de Dados: mesma página (confirmar o link direto de Exclusão de Dados antes de enviar)
 - [ ] Conta de anúncio de teste (se a Kwai exigir)
+
+Observação: `<seu-dominio>` acima é o domínio do backend (Railway), que ainda não confirmei. Confirme antes de cadastrar as URLs de callback e webhook.
 
 ## 5. Depois de receber as credenciais
 
