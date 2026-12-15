@@ -4,6 +4,7 @@ import {
   registrarEnvioAvisoWhatsApp,
   verificarAvisoWhatsApp,
 } from "./avisos-whatsapp";
+import { montarMensagemLembrete, type ItemLembrete } from "./financeiro-lembretes-mensagem";
 
 const FUSO_BRASILIA = "America/Sao_Paulo";
 const HORA_INICIO_ENVIO = 9;
@@ -13,14 +14,6 @@ const ATRASO_PRIMEIRA_VERIFICACAO_MS = 15 * 1000;
 
 let iniciado = false;
 let verificacaoEmAndamento = false;
-
-const PIX_TIPO_LABEL: Record<string, string> = {
-  cpf: "CPF",
-  cnpj: "CNPJ",
-  email: "E-mail",
-  telefone: "Telefone",
-  aleatoria: "Chave aleatória",
-};
 
 function hojeBrasiliaISO(): string {
   const partes = new Intl.DateTimeFormat("en-US", {
@@ -124,72 +117,33 @@ async function enviarWhatsAppFinanceiro(
   }
 }
 
-function formatarValorBRL(valor: unknown): string {
-  return Number(valor || 0).toLocaleString("pt-BR", {
-    style: "currency",
-    currency: "BRL",
-  });
-}
+// Itens de cada lançamento (por cliente, fatura do gestor). Se a consulta falhar,
+// o lembrete sai sem o detalhe em vez de não sair.
+async function itensPorLancamento(db: Pool, ids: number[]) {
+  const mapa = new Map<number, ItemLembrete[]>();
+  if (!ids.length) return mapa;
 
-function montarMensagem(linha: any): string {
-  const diasAtraso = Number(linha.dias_atraso);
-  const nomeCompleto = String(linha.nome || "").trim();
-  const primeiroNome = nomeCompleto ? nomeCompleto.split(/\s+/)[0] : "";
-  const saudacao = primeiroNome ? "Olá, " + primeiroNome + "!" : "Olá!";
+  try {
+    const result = await db.query(
+      "SELECT lancamento_id, tipo, descricao, cliente_id, quantidade, " +
+        "valor_unitario, valor_total, detalhes " +
+        "FROM financeiro_lancamento_itens " +
+        "WHERE lancamento_id = ANY($1::int[]) " +
+        "ORDER BY lancamento_id, ordem, id",
+      [ids]
+    );
 
-  let titulo = "";
-  let situacao = "";
-
-  if (diasAtraso === -1) {
-    titulo = "🔔 *Lembrete de vencimento*";
-    situacao =
-      "Sua cobrança da Plataforma de Leads vence *amanhã, " +
-      linha.vencimento_formatado +
-      "*.";
-  } else if (diasAtraso === 0) {
-    titulo = "⚠️ *Vencimento hoje*";
-    situacao =
-      "Sua cobrança da Plataforma de Leads vence *hoje, " +
-      linha.vencimento_formatado +
-      "*.";
-  } else {
-    titulo = "🚨 *Pagamento pendente*";
-    situacao =
-      "Sua cobrança da Plataforma de Leads venceu em *" +
-      linha.vencimento_formatado +
-      "* e está pendente há *" +
-      diasAtraso +
-      " " +
-      (diasAtraso === 1 ? "dia" : "dias") +
-      "*.";
+    for (const linha of result.rows) {
+      const id = Number(linha.lancamento_id);
+      const lista = mapa.get(id) || [];
+      lista.push(linha);
+      mapa.set(id, lista);
+    }
+  } catch (err) {
+    console.error("[financeiro-whatsapp] erro ao buscar itens dos lançamentos:", err);
   }
 
-  const pixTipo = linha.pix_tipo
-    ? PIX_TIPO_LABEL[String(linha.pix_tipo)] || String(linha.pix_tipo)
-    : "";
-  const pix = linha.pix_chave
-    ? "\n🔑 *PIX" +
-      (pixTipo ? " (" + pixTipo + ")" : "") +
-      ":* " +
-      String(linha.pix_chave)
-    : "";
-
-  const observacao = String(linha.observacao || "").trim();
-  const obs = observacao ? "\n📝 " + observacao : "";
-
-  return (
-    titulo +
-    "\n\n" +
-    saudacao +
-    " " +
-    situacao +
-    "\n\n💰 *Valor:* " +
-    formatarValorBRL(linha.valor) +
-    pix +
-    obs +
-    "\n\nApós o pagamento, envie o comprovante no menu *Financeiro* da plataforma. " +
-    "Assim que o comprovante for enviado, estes lembretes param automaticamente."
-  );
+  return mapa;
 }
 
 async function garantirEstrutura(db: Pool) {
@@ -265,6 +219,10 @@ async function verificarLembretes(db: Pool) {
       "ORDER BY f.mes_referencia ASC, f.id ASC";
 
     const pendentes = await db.query(sql, [hoje]);
+    const itens = await itensPorLancamento(
+      db,
+      pendentes.rows.map((linha: any) => Number(linha.id))
+    );
 
     for (const linha of pendentes.rows) {
       const diasAtraso = Number(linha.dias_atraso);
@@ -280,7 +238,7 @@ async function verificarLembretes(db: Pool) {
       const decisao = await verificarAvisoWhatsApp(db, aviso, Number(linha.usuario_id));
       if (!decisao.envia) continue;
 
-      const mensagem = montarMensagem(linha);
+      const mensagem = montarMensagemLembrete(linha, itens.get(Number(linha.id)));
       const enviado = await enviarWhatsAppFinanceiro(decisao.telefone, mensagem);
       await registrarEnvioAvisoWhatsApp(db, aviso, Number(linha.usuario_id), enviado);
 
